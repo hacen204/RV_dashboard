@@ -1,166 +1,27 @@
 """
 Calculate structure metrics (spreads and butterflies).
+
+All table-building is vectorised:
+  - Weights computed in batch via weights.batch_*_weights
+  - Current values computed via matrix multiply (weights @ field_values)
+  - Deviations computed via pre-computed rolling means
+  - No per-structure Python loops for metrics
 """
 
 import pandas as pd
 import numpy as np
 from typing import Dict, List, Tuple
-from weights import structure_weights, calculate_structure_gamma
-from data_prep import calculate_deviations
+
+from weights import (
+    batch_spread_weights, batch_fly_weights, batch_structure_gamma,
+)
+from data_prep import calculate_deviations, precompute_all_deviations
+from constants import DEVIATION_WINDOWS
 
 
-def calculate_structure_value(
-    data: Dict[str, pd.DataFrame],
-    isins: List[str],
-    weights: np.ndarray,
-    field: str,
-    date: str
-) -> float:
-    """
-    Calculate structure value: sum(wi * fi) for a given field.
-    
-    Parameters:
-    -----------
-    data : dict
-        Issuer data
-    isins : list
-        ISINs in the structure
-    weights : np.ndarray
-        Weights for each ISIN
-    field : str
-        Field name (e.g., 'Y', 'Z', 'RV', 'price')
-    date : str
-        Date
-        
-    Returns:
-    --------
-    value : float
-    """
-    date_dt = pd.to_datetime(date)
-    df = data[field]
-    
-    if date_dt not in df.index:
-        return np.nan
-    
-    values = df.loc[date_dt, isins].values
-    
-    if np.any(pd.isna(values)):
-        return np.nan
-    
-    return np.sum(weights * values)
-
-
-def calculate_structure_carry(
-    data: Dict[str, pd.DataFrame],
-    isins: List[str],
-    weights: np.ndarray,
-    carry_tenor: str,
-    date: str
-) -> float:
-    """
-    Calculate structure carry.
-    
-    Parameters:
-    -----------
-    data : dict
-        Issuer data
-    isins : list
-        ISINs in the structure
-    weights : np.ndarray
-        Weights for each ISIN
-    carry_tenor : str
-        Carry tenor ('3m', '6m', '1Y')
-    date : str
-        Date
-        
-    Returns:
-    --------
-    carry : float
-    """
-    carry_key = f'carry_{carry_tenor}'
-    return calculate_structure_value(data, isins, weights, carry_key, date)
-
-
-def calculate_structure_metrics(
-    data: Dict[str, pd.DataFrame],
-    isins: List[str],
-    structure_type: str,
-    weight_method: str,
-    carry_tenor: str,
-    pricing_date: str
-) -> Dict:
-    """
-    Calculate all metrics for a structure.
-    
-    Returns:
-    --------
-    metrics : dict
-        Dictionary containing:
-        - 'weights': array of weights
-        - 'Y': yield value
-        - 'Z': z-spread value
-        - 'RV': RV value
-        - 'carry_3m', 'carry_6m', 'carry_1Y': carry values
-        - 'gamma': gamma value
-        - 'DevY_1M', 'DevY_2M', 'DevY_3M': yield deviations
-        - 'DevZ_1M', 'DevZ_2M', 'DevZ_3M': z-spread deviations
-        - 'DevRV_1M', 'DevRV_2M', 'DevRV_3M': RV deviations
-    """
-    date_dt = pd.to_datetime(pricing_date)
-    
-    # Calculate weights
-    weights = structure_weights(
-        data, isins, structure_type, weight_method, carry_tenor, pricing_date
-    )
-    
-    metrics = {'weights': weights}
-    
-    # Calculate current values
-    for field in ['Y', 'Z', 'RV']:
-        metrics[field] = calculate_structure_value(data, isins, weights, field, pricing_date)
-    
-    # Calculate carry for all tenors
-    for tenor in ['3m', '6m', '1Y']:
-        carry_key = f'carry_{tenor}'
-        metrics[carry_key] = calculate_structure_carry(data, isins, weights, tenor, pricing_date)
-    
-    # Calculate gamma
-    if date_dt in data['G'].index and date_dt in data['D'].index:
-        gammas = data['G'].loc[date_dt, isins].values
-        durations = data['D'].loc[date_dt, isins].values
-        
-        if not np.any(pd.isna(gammas)) and not np.any(pd.isna(durations)):
-            metrics['gamma'] = calculate_structure_gamma(weights, gammas, durations)
-        else:
-            metrics['gamma'] = np.nan
-    else:
-        metrics['gamma'] = np.nan
-    
-    # Calculate deviations for Y, Z, RV
-    for field in ['Y', 'Z', 'RV']:
-        # Get historical structure values
-        df = data[field]
-        struct_history = pd.Series(index=df.index, dtype=float)
-        
-        for hist_date in df.index:
-            hist_date_str = hist_date.strftime('%Y-%m-%d') if isinstance(hist_date, pd.Timestamp) else str(hist_date)
-            struct_history.loc[hist_date] = calculate_structure_value(
-                data, isins, weights, field, hist_date_str
-            )
-        
-        # Calculate rolling means and deviations
-        from constants import DEVIATION_WINDOWS
-        for window_name, window_days in DEVIATION_WINDOWS.items():
-            rolling_mean = struct_history.rolling(window=window_days, min_periods=window_days//2).mean()
-            
-            if date_dt in struct_history.index:
-                dev = struct_history.loc[date_dt] - rolling_mean.loc[date_dt]
-                metrics[f'Dev{field}_{window_name}'] = dev
-            else:
-                metrics[f'Dev{field}_{window_name}'] = np.nan
-    
-    return metrics
-
+# -----------------------------------------------------------------------
+# Vectorised structure table builders
+# -----------------------------------------------------------------------
 
 def build_structures_table(
     data: Dict[str, pd.DataFrame],
@@ -168,71 +29,117 @@ def build_structures_table(
     structure_type: str,
     weight_method: str,
     carry_tenor: str,
-    pricing_date: str
+    pricing_date: str,
 ) -> pd.DataFrame:
     """
-    Build a table with all structure metrics.
-    
-    Parameters:
-    -----------
-    data : dict
-        Issuer data
-    structures : list
-        List of tuples (each tuple is ISINs for one structure)
-    structure_type : str
-        'spread' or 'fly'
-    weight_method : str
-        Weight method
-    carry_tenor : str
-        Carry tenor for normalization
-    pricing_date : str
-        Pricing date
-        
-    Returns:
-    --------
-    df : pd.DataFrame
-        Table with structure metrics
+    Build a table with all structure metrics — fully vectorised.
+
+    Instead of looping over each structure and calling per-structure functions,
+    we gather all ISINs into index arrays and do batch numpy operations.
     """
-    rows = []
-    
-    for isins in structures:
-        metrics = calculate_structure_metrics(
-            data, list(isins), structure_type, weight_method, carry_tenor, pricing_date
-        )
-        
-        # Create display name
-        display_names = [data['bonds'].loc[isin, 'display_name'] for isin in isins]
-        
-        if structure_type == 'spread':
-            name = f"{display_names[0]} - {display_names[1]}"
-        else:  # fly
-            name = f"{display_names[0]} / {display_names[1]} / {display_names[2]}"
-        
-        row = {
-            'Structure': name,
-            'ISINs': ' | '.join(isins),
-            'Weights': ' | '.join([f"{w:.4f}" for w in metrics['weights']]),
-        }
-        
-        # Add all metrics
-        for key in ['Y', 'Z', 'RV', 'carry_3m', 'carry_6m', 'carry_1Y', 'gamma']:
-            if key in metrics:
-                row[key] = metrics[key]
-        
-        # Add deviations
-        for field in ['Y', 'Z', 'RV']:
-            for window in ['1M', '2M', '3M']:
-                dev_key = f'Dev{field}_{window}'
-                if dev_key in metrics:
-                    row[dev_key] = metrics[dev_key]
-        
-        rows.append(row)
-    
-    if not rows:
+    if not structures:
         return pd.DataFrame()
-    
-    df = pd.DataFrame(rows)
-    return df
+
+    date_dt = pd.to_datetime(pricing_date)
+    n_structs = len(structures)
+    k = len(structures[0])  # 2 for spreads, 3 for flies
+
+    # --- Gather ISIN indices into (N, k) array ---
+    isin_matrix = np.array(structures)  # (N, k) string array
+
+    # --- Look up TTM, carry, field values for all legs at once ---
+    def _lookup(field_df, isin_mat):
+        """Look up values for (N, k) ISINs at date_dt. Returns (N, k) float array."""
+        if date_dt not in field_df.index:
+            return np.full(isin_mat.shape, np.nan)
+        row = field_df.loc[date_dt]
+        # Vectorised: reindex gets values for all ISINs at once
+        flat = row.reindex(isin_mat.ravel()).values
+        return flat.reshape(isin_mat.shape)
+
+    ttm_vals = _lookup(data['ttm'], isin_matrix)
+
+    carry_key = f'carry_{carry_tenor}'
+    if carry_key in data:
+        carry_vals = _lookup(data[carry_key], isin_matrix)
+    else:
+        carry_vals = np.zeros_like(ttm_vals)
+
+    # --- Batch weight computation ---
+    if structure_type == 'spread':
+        weights = batch_spread_weights(ttm_vals, carry_vals, weight_method)
+    else:
+        weights = batch_fly_weights(ttm_vals, carry_vals, weight_method)
+
+    # --- Current values: w @ field for each field ---
+    result = {
+        'Structure': [],
+        'ISINs': [],
+        'Weights': [],
+    }
+
+    # Display names
+    bonds = data['bonds']
+    display_names = bonds['display_name']
+
+    # Build structure names vectorised (list comp is fast for strings)
+    if structure_type == 'spread':
+        result['Structure'] = [
+            f"{display_names.get(s[0], s[0])} - {display_names.get(s[1], s[1])}"
+            for s in structures
+        ]
+    else:
+        result['Structure'] = [
+            f"{display_names.get(s[0], s[0])} / {display_names.get(s[1], s[1])} / {display_names.get(s[2], s[2])}"
+            for s in structures
+        ]
+
+    result['ISINs'] = [' | '.join(s) for s in structures]
+    result['Weights'] = [' | '.join(f"{w:.4f}" for w in row) for row in weights]
+
+    # --- Compute field values: sum(weights * field_values) vectorised ---
+    for field in ('Y', 'Z', 'RV'):
+        field_vals = _lookup(data[field], isin_matrix)  # (N, k)
+        result[field] = np.sum(weights * field_vals, axis=1)
+
+    # --- Carry for all tenors ---
+    for tenor in ('3m', '6m', '1Y'):
+        ckey = f'carry_{tenor}'
+        if ckey in data:
+            c_vals = _lookup(data[ckey], isin_matrix)
+            result[ckey] = np.sum(weights * c_vals, axis=1)
+        else:
+            result[ckey] = np.full(n_structs, np.nan)
+
+    # --- Gamma ---
+    g_vals = _lookup(data['G'], isin_matrix)
+    d_vals = _lookup(data['D'], isin_matrix)
+    result['gamma'] = batch_structure_gamma(weights, g_vals, d_vals)
+
+    # --- Deviations: pre-compute rolling means for each field, then apply weights ---
+    for field in ('Y', 'Z', 'RV'):
+        field_df = data[field]
+        if date_dt not in field_df.index:
+            for wn in DEVIATION_WINDOWS:
+                result[f'Dev{field}_{wn}'] = np.full(n_structs, np.nan)
+            continue
+
+        current_vals = _lookup(field_df, isin_matrix)  # (N, k)
+        current_struct = np.sum(weights * current_vals, axis=1)  # (N,)
+
+        for window_name, window_days in DEVIATION_WINDOWS.items():
+            rolling_mean_df = field_df.rolling(
+                window=window_days, min_periods=window_days // 2
+            ).mean()
+
+            if date_dt in rolling_mean_df.index:
+                mean_vals = _lookup(rolling_mean_df, isin_matrix)  # (N, k)
+                mean_struct = np.sum(weights * mean_vals, axis=1)  # (N,)
+                result[f'Dev{field}_{window_name}'] = current_struct - mean_struct
+            else:
+                result[f'Dev{field}_{window_name}'] = np.full(n_structs, np.nan)
+
+    return pd.DataFrame(result)
 
 
 def build_bonds_table(
@@ -240,84 +147,72 @@ def build_bonds_table(
     isins: List[str],
     weight_method: str,
     carry_tenor: str,
-    pricing_date: str
+    pricing_date: str,
 ) -> pd.DataFrame:
     """
-    Build a table with bond-level metrics.
-    
-    Parameters:
-    -----------
-    data : dict
-        Issuer data
-    isins : list
-        List of ISINs to include
-    weight_method : str
-        Weight method (affects carry normalization for weight column)
-    carry_tenor : str
-        Carry tenor
-    pricing_date : str
-        Pricing date
-        
-    Returns:
-    --------
-    df : pd.DataFrame
-        Table with bond metrics
+    Build a table with bond-level metrics — vectorised.
+    No per-bond loops: uses pandas reindex / loc operations on whole arrays.
     """
-    date_dt = pd.to_datetime(pricing_date)
-    
-    rows = []
-    
-    for isin in isins:
-        bonds = data['bonds']
-        
-        row = {
-            'ISIN': isin,
-            'Name': bonds.loc[isin, 'display_name'],
-            'Coupon': bonds.loc[isin, 'coupon'],
-            'Maturity': bonds.loc[isin, 'maturity'],
-            'Length': bonds.loc[isin, 'length'],
-            'TTM': data['ttm'].loc[date_dt, isin] if date_dt in data['ttm'].index else np.nan,
-        }
-        
-        # Add current values
-        for field in ['price', 'Y', 'Z', 'RV', 'D', 'G']:
-            if date_dt in data[field].index:
-                row[field] = data[field].loc[date_dt, isin]
-            else:
-                row[field] = np.nan
-        
-        # Add carry
-        for tenor in ['3m', '6m', '1Y']:
-            carry_key = f'carry_{tenor}'
-            if date_dt in data[carry_key].index:
-                row[carry_key] = data[carry_key].loc[date_dt, isin]
-            else:
-                row[carry_key] = np.nan
-        
-        # Add deviations
-        for field in ['Y', 'Z', 'RV']:
-            devs = calculate_deviations(data, pricing_date, field)
-            for dev_key, dev_series in devs.items():
-                if isin in dev_series.index:
-                    row[f'Dev{field}_{dev_key[3:]}'] = dev_series[isin]
-                else:
-                    row[f'Dev{field}_{dev_key[3:]}'] = np.nan
-        
-        # Weight is 1 for bonds unless normalizing by carry
-        if weight_method == 'carry':
-            carry_key = f'carry_{carry_tenor}'
-            if date_dt in data[carry_key].index:
-                carry_val = data[carry_key].loc[date_dt, isin]
-                row['Weight'] = 1.0 / carry_val if not pd.isna(carry_val) and abs(carry_val) > 1e-6 else 1.0
-            else:
-                row['Weight'] = 1.0
-        else:
-            row['Weight'] = 1.0
-        
-        rows.append(row)
-    
-    if not rows:
+    if not isins:
         return pd.DataFrame()
-    
-    df = pd.DataFrame(rows)
-    return df
+
+    date_dt = pd.to_datetime(pricing_date)
+    bonds = data['bonds']
+    isin_arr = np.array(isins)
+    n = len(isins)
+
+    # --- Static bond info (from bonds df, all at once) ---
+    bonds_sub = bonds.reindex(isins)
+    result = pd.DataFrame({
+        'ISIN': isins,
+        'Name': bonds_sub['display_name'].values,
+        'Coupon': bonds_sub['coupon'].values,
+        'Maturity': bonds_sub['maturity'].values,
+        'Length': bonds_sub['length'].values,
+    })
+
+    # --- Time-series fields at pricing date ---
+    def _row_vals(field_key):
+        df = data[field_key]
+        if date_dt in df.index:
+            return df.loc[date_dt].reindex(isins).values
+        return np.full(n, np.nan)
+
+    result['TTM'] = _row_vals('ttm')
+
+    for field in ('price', 'Y', 'Z', 'RV', 'D', 'G'):
+        result[field] = _row_vals(field)
+
+    for tenor in ('3m', '6m', '1Y'):
+        ckey = f'carry_{tenor}'
+        result[ckey] = _row_vals(ckey) if ckey in data else np.full(n, np.nan)
+
+    # --- Deviations (vectorised) ---
+    devs_all = precompute_all_deviations(data, pricing_date)
+    for field in ('Y', 'Z', 'RV'):
+        for window_name in DEVIATION_WINDOWS:
+            dev_key = f'Dev{window_name}'
+            if dev_key in devs_all[field]:
+                dev_series = devs_all[field][dev_key]
+                result[f'Dev{field}_{window_name}'] = dev_series.reindex(isins).values
+            else:
+                result[f'Dev{field}_{window_name}'] = np.full(n, np.nan)
+
+    # --- Weight column ---
+    if weight_method == 'carry':
+        carry_vals = _row_vals(f'carry_{carry_tenor}')
+        safe_carry = np.where(
+            (np.abs(carry_vals) < 1e-6) | np.isnan(carry_vals),
+            1.0,
+            carry_vals,
+        )
+        w = np.where(
+            (np.abs(carry_vals) < 1e-6) | np.isnan(carry_vals),
+            1.0,
+            1.0 / safe_carry,
+        )
+        result['Weight'] = w
+    else:
+        result['Weight'] = 1.0
+
+    return result

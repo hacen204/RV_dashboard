@@ -1,6 +1,10 @@
 """
 Mock rv_utils module for testing.
 Replace this with your actual rv_utils implementation.
+
+Generates 41 bonds per issuer with realistic structure:
+  3x2Y, 5x3Y, 10x7Y, 10x10Y, 10x30Y, 3x50Y
+Each series has 2 issuances: ~1 month ago and ~3 months ago.
 """
 
 import pandas as pd
@@ -8,85 +12,124 @@ import numpy as np
 from datetime import datetime, timedelta
 
 
+# Bond distribution per issuer
+BOND_SPEC = [
+    # (length_label, tenor_years, count)
+    (2, 2, 3),
+    (3, 3, 5),
+    (7, 7, 10),
+    (10, 10, 10),
+    (30, 30, 10),
+    (50, 50, 3),
+]
+
+NUM_HISTORY_DAYS = 252 * 10  # 10 years of business days
+REFERENCE_DATE = datetime(2026, 9, 2)
+
+
+def _build_bonds(issuer_code: str, rng: np.random.Generator) -> pd.DataFrame:
+    """Build bonds dataframe for an issuer — fully vectorized."""
+    rows = []
+    idx = 0
+    ref = pd.Timestamp(REFERENCE_DATE)
+
+    for length, tenor_years, count in BOND_SPEC:
+        for j in range(count):
+            idx += 1
+            # Stagger maturities: spread issuances across the tenor bucket
+            # Two issuance waves: ~1 month ago and ~3 months ago
+            if j % 2 == 0:
+                issue_offset_days = 30  # issued ~1 month ago
+            else:
+                issue_offset_days = 90  # issued ~3 months ago
+
+            # Maturity = reference + tenor_years - small stagger per bond in bucket
+            stagger_months = (j - count // 2) * 2  # spread maturities a few months apart
+            maturity = ref + pd.DateOffset(years=tenor_years, months=stagger_months)
+
+            coupon = round(rng.uniform(0.0, 5.0), 3)
+            isin = f"{issuer_code}{idx:08d}"
+
+            rows.append({
+                'isin': isin,
+                'coupon': coupon,
+                'maturity': maturity,
+                'length': length,
+            })
+
+    df = pd.DataFrame(rows).set_index('isin')
+    df['maturity'] = pd.to_datetime(df['maturity'])
+    return df
+
+
 def get_bonds_data(issuer_code: str) -> dict:
     """
-    Mock function - returns sample bond data.
-    Replace with actual implementation that reads from parquet files.
+    Generate sample bond data for an issuer.
+    All time-series are generated via vectorized numpy operations.
     """
-    # Create sample bonds
-    bonds = pd.DataFrame({
-        'coupon': [0.0, 0.5, 1.0, 2.5, 3.5, 4.0],
-        'maturity': pd.to_datetime([
-            '2027-04-25', '2030-05-25', '2033-05-25', 
-            '2040-05-25', '2050-05-25', '2055-05-25'
-        ]),
-        'name': [
-            f'{issuer_code} 0.0 04/2027',
-            f'{issuer_code} 0.5 05/2030',
-            f'{issuer_code} 1.0 05/2033',
-            f'{issuer_code} 2.5 05/2040',
-            f'{issuer_code} 3.5 05/2050',
-            f'{issuer_code} 4.0 05/2055'
-        ],
-        'length': [3, 5, 7, 10, 10, 10]
-    }, index=[f'{issuer_code}0000000{i}' for i in range(1, 7)])
-    
-    # Create sample time series data
-    dates = pd.date_range(end=datetime(2026,9,2), periods=252*10, freq='B')  # 10 years of business days
+    rng = np.random.default_rng(42 + abs(hash(issuer_code)) % 10000)
+
+    bonds = _build_bonds(issuer_code, rng)
     isins = bonds.index.tolist()
-    
-    # Generate sample price data
-    np.random.seed(42 + hash(issuer_code) % 1000)
+    n_bonds = len(isins)
+
+    dates = pd.bdate_range(end=REFERENCE_DATE, periods=NUM_HISTORY_DAYS)
+    n_dates = len(dates)
+
+    # --- Vectorised time-series generation ---
+
+    # Price: random walk around 100
+    price_noise = rng.standard_normal((n_dates, n_bonds)).cumsum(axis=0) * 0.05
     price = pd.DataFrame(
-        np.random.uniform(95, 105, size=(len(dates), len(isins))),
-        index=dates,
-        columns=isins
+        100.0 + price_noise,
+        index=dates, columns=isins,
     )
-    
-    # Generate sample yield data
-    base_yields = np.array([0.5, 1.0, 1.5, 2.0, 2.3, 2.5])
+
+    # Yield: base curve + noise
+    tenor_years = bonds['length'].values.astype(float)
+    # Simple Nelson-Siegel-ish base curve
+    base_curve = 0.5 + 2.0 * (1 - np.exp(-tenor_years / 10))  # (n_bonds,)
+    yield_noise = rng.standard_normal((n_dates, n_bonds)) * 0.15
+    # Small random walk component
+    yield_rw = rng.standard_normal((n_dates, n_bonds)).cumsum(axis=0) * 0.005
     Y = pd.DataFrame(
-        base_yields + np.random.randn(len(dates), len(isins)) * 0.2,
-        index=dates,
-        columns=isins
+        base_curve[np.newaxis, :] + yield_noise + yield_rw,
+        index=dates, columns=isins,
     )
-    
-    # Generate sample z-spread data
-    Z = Y + np.random.uniform(0.1, 0.3, size=(len(dates), len(isins)))
-    
-    # Generate sample duration data
-    ttm_base = np.array([3, 7, 10, 17, 27, 32])
+
+    # Z-spread: yield + small positive spread
+    z_spread_base = rng.uniform(0.05, 0.30, size=n_bonds)
+    Z = pd.DataFrame(
+        Y.values + z_spread_base[np.newaxis, :] + rng.standard_normal((n_dates, n_bonds)) * 0.02,
+        index=dates, columns=isins,
+    )
+
+    # TTM: vectorised (maturity_j - date_i) / 365.25
+    maturities_ns = bonds['maturity'].values.astype('datetime64[ns]')  # (n_bonds,)
+    dates_ns = dates.values.astype('datetime64[ns]')  # (n_dates,)
+    # Broadcast: (n_dates, n_bonds)
+    ttm_days = (maturities_ns[np.newaxis, :] - dates_ns[:, np.newaxis]).astype('timedelta64[D]').astype(float)
+    ttm_vals = np.maximum(ttm_days / 365.25, 0.0)
+    ttm = pd.DataFrame(ttm_vals, index=dates, columns=isins)
+
+    # Duration: approximate as TTM * discount factor
     D = pd.DataFrame(
-        np.tile(ttm_base, (len(dates), 1)) * 0.95,  # Approximate duration
-        index=dates,
-        columns=isins
+        ttm_vals * np.clip(1.0 - Y.values * 0.03, 0.7, 1.0),
+        index=dates, columns=isins,
     )
-    
-    # Generate sample gamma data
+
+    # Gamma (convexity proxy): roughly duration^2 / 100
     G = pd.DataFrame(
-        np.random.uniform(0.5, 2.0, size=(len(dates), len(isins))),
-        index=dates,
-        columns=isins
+        D.values ** 2 / 100.0 + rng.standard_normal((n_dates, n_bonds)) * 0.05,
+        index=dates, columns=isins,
     )
-    
-    # Generate sample TTM data
-    ttm_data = []
-    for date in dates:
-        ttm_row = []
-        for maturity in bonds['maturity']:
-            years_to_maturity = (maturity - date).days / 365.25
-            ttm_row.append(max(0, years_to_maturity))
-        ttm_data.append(ttm_row)
-    
-    ttm = pd.DataFrame(ttm_data, index=dates, columns=isins)
-    
-    # Generate sample RV data (rich/cheap indicator)
+
+    # RV (rich/cheap): random walk
     RV = pd.DataFrame(
-        np.random.randn(len(dates), len(isins)) * 5,  # Random walk RV
-        index=dates,
-        columns=isins
+        rng.standard_normal((n_dates, n_bonds)).cumsum(axis=0) * 0.3,
+        index=dates, columns=isins,
     )
-    
+
     return {
         'bonds': bonds,
         'price': price,
@@ -95,41 +138,47 @@ def get_bonds_data(issuer_code: str) -> dict:
         'D': D,
         'G': G,
         'ttm': ttm,
-        'RV': RV
+        'RV': RV,
     }
 
 
-def carry(isin: str, pricing_date: str, tenor: str) -> float:
+def carry_vectorized(data: dict, tenor: str) -> pd.DataFrame:
     """
-    Mock function - returns sample carry.
-    Replace with actual implementation.
-    
-    Carry = forward yield - spot yield (annualized, in bps)
+    Vectorized carry calculation for ALL bonds and ALL dates at once.
+    Returns a DataFrame of carry values (dates x isins).
+
+    Carry ≈ (forward_yield - spot_yield) annualised in bps.
+    Mock: deterministic function of yield level + tenor.
     """
-    # Generate deterministic but varied carry based on inputs
-    seed = hash(isin + pricing_date + tenor) % 10000
-    np.random.seed(seed)
-    
-    # Typical carry range: -50 to +50 bps
-    base_carry = np.random.uniform(-30, 30)
-    
-    # Add some structure
-    if tenor == '3m':
-        carry_val = base_carry
-    elif tenor == '6m':
-        carry_val = base_carry * 1.2
-    else:  # 1Y
-        carry_val = base_carry * 1.5
-    
-    return carry_val
+    Y = data['Y']
+    ttm = data['ttm']
+
+    tenor_months = {'3m': 3, '6m': 6, '1Y': 12}[tenor]
+    tenor_frac = tenor_months / 12.0
+
+    # Simple carry model: slope * tenor_fraction + noise based on yield level
+    # carry ≈ yield_change per unit time along the curve (roll-down)
+    # Use diff of yields as proxy for slope, scaled by tenor
+    slope = Y.diff(axis=1).fillna(0.0)
+    carry = slope * tenor_frac * 100  # in bps
+    # Add small deterministic perturbation based on ttm
+    carry = carry + (ttm.values * 0.1 - 1.0) * tenor_frac
+
+    # Mask out bonds with < 6 months to maturity
+    carry = carry.where(ttm >= 0.5, np.nan)
+
+    return carry
 
 
 def get_key_bonds(issuer_code: str, pricing_date: str) -> list:
     """
-    Mock function - returns sample key bonds.
-    Replace with actual implementation.
-    
-    Should return ISINs of benchmark/CTD bonds.
+    Return key bonds: the latest-maturity ISIN per length bucket.
     """
-    # For mock: return first 3 bonds as "key bonds"
-    return [f'{issuer_code}0000000{i}' for i in range(1, 4)]
+    data = get_bonds_data(issuer_code)
+    bonds = data['bonds']
+    key = []
+    for length in sorted(bonds['length'].unique()):
+        subset = bonds[bonds['length'] == length]
+        latest = subset['maturity'].idxmax()
+        key.append(latest)
+    return key
