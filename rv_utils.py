@@ -32,7 +32,7 @@ def get_bonds_data(issuer_code: str) -> dict:
     }, index=[f'{issuer_code}0000000{i}' for i in range(1, 7)])
     
     # Create sample time series data
-    dates = pd.date_range(end=datetime.now(), periods=252*10, freq='B')  # 10 years of business days
+    dates = pd.date_range(end=datetime(2026,9,2), periods=252*10, freq='B')  # 10 years of business days
     isins = bonds.index.tolist()
     
     # Generate sample price data
